@@ -1,63 +1,75 @@
-# This example requires the 'message_content' intent.
+import asyncio
+from collections import defaultdict
+import logging
+from typing import Dict, List
 
 import discord
+from discord import Intents, Interaction, app_commands
 from discord.ext import commands
-from discord import Intents, Interaction
-from typing import Any, Dict, List
-import logging
-import asyncio
-
-from requests import session
 
 from ..api.notifier import USNotifier
 from ..api.status import SessionInfo
 
 
-import discord
-from discord.ext import commands
+# UNIL can display weekdays in French, while Discord channel names use English.
+WEEKDAYS = {
+    "monday": ("mon", "mo", "lundi", "lun", "lu"),
+    "tuesday": ("tue", "tues", "tu", "mardi", "mar", "ma"),
+    "wednesday": ("wed", "we", "mercredi", "mer", "me"),
+    "thursday": ("thu", "thur", "thurs", "th", "jeudi", "jeu", "je"),
+    "friday": ("fri", "fr", "vendredi", "ven", "ve"),
+    "saturday": ("sat", "sa", "samedi", "sam"),
+    "sunday": ("sun", "su", "dimanche", "dim", "di"),
+}
+DAY_TO_CHANNEL = {
+    label: weekday
+    for weekday, aliases in WEEKDAYS.items()
+    for label in (weekday, *aliases)
+}
+
 
 class USNDiscordBot(commands.Bot):
     def __init__(self, intents: Intents):
         super().__init__(command_prefix="!", intents=intents)
-        
-        # Mutable state
         self.usnotifier = USNotifier(interval=60, callback=self.send_notification)
+        # Server ID -> course title -> weekday -> channel ID
+        self.subscriptions: Dict[int, Dict[str, Dict[str, int]]] = {}
+        self.channel_setup_locks = defaultdict(asyncio.Lock)
 
-        # Setup slash commands
-        self.tree.command(name="watch", description="Set a watched course (give the URL)")(self.watch_url)
+        self.tree.command(name="watch", description="Watch a course in this server's weekday channels")(self.watch_url)
         self.tree.command(name="setinterval", description="Set an interval")(self.set_interval)
         self.tree.command(name="status", description="Status of the bot")(self.get_status)
-        self.tree.command(name="unsubscribe", description="Unsubscribe this channel from every course")(self.unsubscribe)
+        self.tree.command(name="unsubscribe", description="Unsubscribe this weekday channel from every course")(self.unsubscribe)
 
-        self.alert_channel_id = dict()
-
+    @app_commands.guild_only()
     async def unsubscribe(self, interaction: Interaction):
-        courses = []
-        for course, channel_ids in self.alert_channel_id.items():
-            if interaction.channel_id in channel_ids:
-                self.alert_channel_id[course] = channel_ids.difference({interaction.channel_id})
-                courses.append(course)
-        
-        courses_str = ", ".join(courses)
-        await interaction.response.send_message(f"Unsubscribed <#{interaction.channel_id}> from {courses_str}")
+        courses = self.subscriptions.get(interaction.guild_id, {})
+        removed = []
+        for title, channels in list(courses.items()):
+            for weekday, channel_id in list(channels.items()):
+                if channel_id == interaction.channel_id:
+                    del channels[weekday]
+                    removed.append(title)
+            if not channels:
+                del courses[title]
 
+        if removed:
+            message = f"Unsubscribed <#{interaction.channel_id}> from {', '.join(removed)}"
+        else:
+            message = "This channel has no course subscriptions."
+        await interaction.response.send_message(message)
+
+    @app_commands.guild_only()
     async def get_status(self, interaction: Interaction):
-        status = discord.Embed(title="Status", 
-                               description=f"Status of USNotifier (pinging every {self.usnotifier.interval} seconds)", 
+        status = discord.Embed(title="Status",
+                               description=f"Status of USNotifier (pinging every {self.usnotifier.interval} seconds)",
                                color=0x00ff00)
 
-        for course, channel_ids in self.alert_channel_id.items():
-            if len(channel_ids) == 0:
-                continue
-
-            channels = "**Subscribed channels**:\n"
-            for channel_id in channel_ids:
-                channels += f"<#{channel_id}>\n"
-
-            status.add_field(name=course, value=channels, inline=True)
+        for course, channels in self.subscriptions.get(interaction.guild_id, {}).items():
+            mentions = "\n".join(f"<#{channel_id}>" for channel_id in channels.values())
+            status.add_field(name=course, value=mentions, inline=True)
 
         await interaction.response.send_message(embed=status)
-
 
     async def setup_hook(self):
         await self.tree.sync()
@@ -73,67 +85,66 @@ class USNDiscordBot(commands.Bot):
         if not self.usnotifier.is_running and self.usnotifier.should_run:
             self.loop.create_task(self.usnotifier.start())
 
-    async def watch_url(self, interaction: discord.Interaction, course_url: str):
-        title = self.usnotifier.add_watch_url(course_url)
-        
+    async def weekday_channels(self, guild: discord.Guild) -> Dict[str, int]:
+        # Fetch inside the lock so concurrent watches see channels just created.
+        async with self.channel_setup_locks[guild.id]:
+            existing = {
+                channel.name: channel
+                for channel in await guild.fetch_channels()
+                if isinstance(channel, discord.TextChannel)
+            }
+            channels = {}
+            for weekday in WEEKDAYS:
+                channel = existing.get(weekday)
+                if channel is None:
+                    channel = await guild.create_text_channel(weekday)
+                channels[weekday] = channel.id
+            return channels
+
+    @app_commands.guild_only()
+    async def watch_url(self, interaction: Interaction, course_url: str):
+        await interaction.response.defer(thinking=True)
+        title = self.usnotifier.requester.get_sport_title(course_url)
         if title is None:
-            await interaction.response.send_message(f"Failed to watch {course_url}")
+            await interaction.followup.send(f"Failed to watch {course_url}")
             return
 
-        self.alert_channel_id[title] = \
-                self.alert_channel_id.get(title, set()).union({interaction.channel_id})
+        channels = await self.weekday_channels(interaction.guild)
+        self.subscriptions.setdefault(interaction.guild_id, {})[title] = channels
+        self.usnotifier.watched_urls.add(course_url)
 
-        await interaction.response.send_message(f"Watching course {course_url} ({title})")
+        mentions = ", ".join(f"<#{channel_id}>" for channel_id in channels.values())
+        await interaction.followup.send(f"Watching {title} in {mentions}")
 
     async def set_interval(self, interaction: discord.Interaction, interval: int):
         try:
             self.usnotifier.set_interval(interval)
-            await interaction.response.send_message(f"Interval set to {interval} seconds")
         except ValueError as e:
             await interaction.response.send_message(f"Set interval failed with error {e}")
-
+            return
+        await interaction.response.send_message(f"Interval set to {interval} seconds")
 
     async def send_notification(self, session_infos: List[SessionInfo]):
-        if self.alert_channel_id == None:
-            return
-
-        if len(session_infos) == 0:
-            logging.info("Empty session info")
-            return
-
-        grouped_sessions = self.group_by_course(session_infos)
-
-        for sport_title, channel_ids in self.alert_channel_id.items():
-            sessions = grouped_sessions.get(sport_title, [])
-
-            logging.info(f"For {sport_title}: {sessions}")
-
-            if len(sessions) == 0:
-                return
-            
-            formatted_alert = self.format_session_infos(sessions)
-
-            logging.info(f"Sending {formatted_alert}")
-
-            for channel_id in channel_ids:
-                channel = self.get_channel(channel_id)
-
-                if channel is None:
-                    channel = await self.fetch_channel(channel_id)
-
-                await channel.send(formatted_alert)
-
-    def group_by_course(self, session_infos: List[SessionInfo]) -> Dict[str, List[SessionInfo]]:
-        grouped_sessions = dict()
+        deliveries = defaultdict(list)
         for info in session_infos:
-            grouped_sessions[info.sport_title] = grouped_sessions.get(info.sport_title, []) + [info]
+            weekday = DAY_TO_CHANNEL.get(info.day.strip().casefold().rstrip("."))
+            if weekday is None:
+                logging.warning("Unrecognized weekday %r for %s", info.day, info.sport_title)
+                continue
+            for courses in self.subscriptions.values():
+                channel_id = courses.get(info.sport_title, {}).get(weekday)
+                if channel_id is not None:
+                    deliveries[channel_id].append(info)
 
-        return grouped_sessions
+        for channel_id, sessions in deliveries.items():
+            channel = self.get_channel(channel_id)
+            if channel is None:
+                channel = await self.fetch_channel(channel_id)
+            await channel.send(self.format_session_infos(sessions))
 
     def format_session_infos(self, session_infos: List[SessionInfo]) -> str:
         formatted_string = ""
         for info in session_infos:
             formatted_string += f"@everyone 🏐 {info.sport_title} on 📅 {info.day} {info.datetime} at 🕙 {info.hour}: {info.num_spots} available in 🏫 {info.room} !!\n"
-        
+
         return formatted_string
-    
